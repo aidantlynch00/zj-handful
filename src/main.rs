@@ -30,7 +30,8 @@ struct Plugin {
     buffered_command: Option<Command>,
     clients: Option<Vec<ClientInfo>>,
     tabs: Option<Vec<TabInfo>>,
-    picked: Vec<PaneId>,
+    picked: Vec<(PaneId, PaneInfo)>,
+    render_ui: bool,
 }
 
 register_plugin!(Plugin);
@@ -66,7 +67,7 @@ impl TryFrom<String> for Command {
 }
 
 impl ZellijPlugin for Plugin {
-    fn load(&mut self, _configuration: BTreeMap<String, String>) {
+    fn load(&mut self, configuration: BTreeMap<String, String>) {
         #[cfg(feature = "tracing")]
         init_tracing();
         tracing::debug!("tracing initialized");
@@ -87,6 +88,13 @@ impl ZellijPlugin for Plugin {
 
         request_permission(permissions);
         tracing::info!("requested permissions {:?}", permissions);
+
+        self.render_ui = configuration.get("ui")
+            .map(|ui_conf| match ui_conf.as_str() {
+                "true" => true,
+                _ => false,
+            })
+            .unwrap_or_default();
     }
 
     #[tracing::instrument(skip_all)]
@@ -135,7 +143,11 @@ impl ZellijPlugin for Plugin {
         false
     }
 
-    fn render(&mut self, _rows: usize, _cols: usize) { }
+    fn render(&mut self, _rows: usize, _cols: usize) {
+        if !self.render_ui {
+            return;
+        }
+    }
 }
 
 impl Plugin {
@@ -158,16 +170,16 @@ impl Plugin {
     }
 
     #[tracing::instrument(skip_all)]
-    fn handle_command(&mut self) {
+    fn handle_command(&mut self) -> bool {
         match (&self.tabs, &self.clients) {
             (Some(_), Some(_)) => { },
             _ => {
                 tracing::debug!("cannot handle command yet");
-                return;
+                return false;
             }
         };
 
-        if let Some(command) = &self.buffered_command {
+        if let Some(command) = &self.buffered_command.take() {
             match command {
                 Command::Throw => {
                     tracing::trace!("handling throw");
@@ -176,39 +188,44 @@ impl Plugin {
                     new_tab::<&str>(None, None);
                     self.tabs = None;
                     self.buffered_command = Some(Command::Place);
-                    return;
                 },
-                Command::Pick(hide) => self.pick(*hide),
+                Command::Pick(hide) => {
+                    return self.pick(*hide);
+                },
                 Command::Place => self.place(),
                 Command::Toss => self.toss(),
                 Command::Spike => self.spike(),
                 Command::Squeeze => self.squeeze(),
                 Command::Drop => self.drop(),
                 Command::Chuck => self.chuck(),
-            }
-
-            self.buffered_command = None;
+            };
         }
+
+        return false;
     }
 
     #[tracing::instrument(skip_all)]
-    fn pick(&mut self, hide: bool) {
+    fn pick(&mut self, hide: bool) -> bool {
         tracing::trace!("pick called");
-        if let Some(pane) = self.get_focused_pane() {
-            if !self.picked.contains(&pane) {
-                tracing::info!("picking pane {:?}", pane);
-                self.picked.push(pane);
+        if let Some((id, info)) = self.get_focused_pane_info() {
+            if !self.picked.iter().any(|(picked_id, _)| *picked_id == id) {
+                tracing::info!("picking pane {:?}", id);
+                self.picked.push((id, info));
 
                 if hide {
-                    tracing::debug!("hiding pane {:?}", pane);
-                    hide_pane_with_id(pane);
+                    tracing::debug!("hiding pane {:?}", id);
+                    hide_pane_with_id(id);
                 }
                 else {
-                    tracing::debug!("highlighting pane {:?}", pane);
-                    highlight_and_unhighlight_panes(vec![pane], Vec::new());
+                    tracing::debug!("highlighting pane {:?}", id);
+                    highlight_and_unhighlight_panes(vec![id], Vec::new());
                 }
+
+                return true;
             }
         }
+
+        return false;
     }
 
     #[tracing::instrument(skip_all)]
@@ -222,7 +239,11 @@ impl Plugin {
             self.reset_picked_panes();
 
             tracing::info!("placing {:?}", self.picked);
-            break_panes_to_tab_with_index(self.picked.as_slice(), tab.position, true);
+            let picked_ids = self.picked.iter()
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<PaneId>>();
+
+            break_panes_to_tab_with_index(picked_ids.as_slice(), tab.position, true);
             self.picked.clear();
         }
 
@@ -235,7 +256,9 @@ impl Plugin {
 
         self.reset_picked_panes();
 
-        let picked = std::mem::take(&mut self.picked);
+        let picked = self.picked_pane_ids();
+        self.picked.clear();
+
         float_multiple_panes(picked);
         close_self();
     }
@@ -246,7 +269,8 @@ impl Plugin {
 
         self.reset_picked_panes();
 
-        let picked = std::mem::take(&mut self.picked);
+        let picked = self.picked_pane_ids();
+        self.picked.clear();
         embed_multiple_panes(picked);
         close_self();
     }
@@ -257,7 +281,8 @@ impl Plugin {
 
         self.reset_picked_panes();
 
-        let picked = std::mem::take(&mut self.picked);
+        let picked = self.picked_pane_ids();
+        self.picked.clear();
         stack_panes(picked);
         close_self();
     }
@@ -275,7 +300,8 @@ impl Plugin {
     fn chuck(&mut self) {
         tracing::trace!("chuck called");
 
-        let picked = std::mem::take(&mut self.picked);
+        let picked = self.picked_pane_ids();
+        self.picked.clear();
         close_multiple_panes(picked);
         close_self();
     }
@@ -292,22 +318,30 @@ impl Plugin {
         }
     }
 
-    fn get_focused_pane(&self) -> Option<PaneId> {
+    fn get_focused_pane_info(&self) -> Option<(PaneId, PaneInfo)> {
         for client in self.clients.as_ref()? {
             if client.is_current_client {
-                return Some(client.pane_id);
+                return get_pane_info(client.pane_id)
+                    .and_then(|info| Some((client.pane_id, info)));
             }
         }
 
         None
     }
 
+    fn picked_pane_ids(&self) -> Vec<PaneId> {
+        self.picked.iter()
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<PaneId>>()
+    }
+
     fn reset_picked_panes(&self) {
-        for pane in &self.picked {
-            tracing::debug!("showing pane {:?}", pane);
-            show_pane_with_id(*pane, false);
+        let picked = self.picked_pane_ids();
+        for id in picked.iter() {
+            tracing::debug!("showing pane {:?}", id);
+            show_pane_with_id(*id, false, false);
         }
 
-        highlight_and_unhighlight_panes(Vec::new(), self.picked.clone());
+        highlight_and_unhighlight_panes(Vec::new(), picked);
     }
 }
